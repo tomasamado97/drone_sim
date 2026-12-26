@@ -12,10 +12,11 @@ use crate::model::{DroneModel, Propeller};
 use crate::physics::drone::{Build, CLOCKWISE, find, motor_positions};
 use crate::physics::parts::FRAMES;
 use crate::physics::faults::{Faults, Sensors};
-use crate::physics::nav::{self, Autopilot, Conditions, Mission, Signals, Task};
-use crate::physics::flight::{self, Airframe, Gusts, POST_HEIGHT, POST_RADIUS, POSTS, STEP};
+use crate::physics::nav::{Conditions, Mission, Signals, Source, Task};
+use crate::physics::flight::{self, Airframe, POST_HEIGHT, POST_RADIUS, POSTS, STEP};
 use crate::physics::pid::{Controller, Gains, Sticks};
 use crate::physics::power::{RESERVE, low_cell_volts};
+use crate::physics::swarm::{self, Drone, Formation};
 
 /// Which page of the right-hand window is open.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -53,6 +54,7 @@ pub struct Settings {
     pub sensors: Sensors,
     pub signals: Signals,
     pub mission: Mission,
+    pub formation: Formation,
     /// What a click on the map places.
     pub placing_jammer: bool,
     /// How much ground the map shows, m.
@@ -76,6 +78,7 @@ impl Default for Settings {
             sensors: Sensors::default(),
             signals: Signals::default(),
             mission: Mission::default(),
+            formation: Formation::default(),
             placing_jammer: false,
             map_width: 120.0,
         }
@@ -91,6 +94,7 @@ impl Settings {
             faults: self.faults,
             signals: self.signals,
             mission: self.mission.clone(),
+            formation: self.formation,
             wind: Quat::from_rotation_y(self.heading.to_radians()) * Vec3::Z * self.wind,
             gusts: self.gusts,
             stabilise: self.stabilise,
@@ -105,10 +109,9 @@ pub struct Flight(Option<Craft>);
 
 struct Craft {
     air: Airframe,
-    state: flight::State,
-    control: Controller,
-    gusts: Gusts,
-    autopilot: Autopilot,
+    /// One, or a swarm. The first is the one the camera and instruments follow.
+    drones: Vec<Drone>,
+    formation: Formation,
     /// Where it has been, seen from above.
     trail: Vec<Vec2>,
     /// Keyboard keys eased into stick positions.
@@ -209,14 +212,12 @@ pub struct Gauge<'a> {
 }
 
 impl Flight {
-    /// A fresh drone on the pad.
-    pub fn new(build: &Build) -> Self {
+    /// Fresh drones on their pads.
+    pub fn new(build: &Build, formation: Formation) -> Self {
         Flight(Airframe::new(build).map(|air| Craft {
-            state: air.at_rest(),
+            drones: swarm::line_up(&air, &formation),
+            formation,
             air,
-            control: Controller::default(),
-            gusts: Gusts::default(),
-            autopilot: Autopilot::default(),
             trail: Vec::new(),
             keys: Sticks::default(),
             throttle: [0.0; 4],
@@ -232,7 +233,8 @@ impl Flight {
     }
 
     pub fn gauge(&self) -> Option<Gauge<'_>> {
-        let Craft { air, state, log, .. } = self.0.as_ref()?;
+        let Craft { air, drones, log, .. } = self.0.as_ref()?;
+        let state = &drones[0].state;
         let (charge, cell_volts) = (air.charge(state.used_ah), state.volts / air.cells() as f32);
         let usable = (air.used_at(RESERVE) - state.used_ah).max(0.0);
         Some(Gauge {
@@ -250,32 +252,43 @@ impl Flight {
 
     pub fn start_mission(&mut self) {
         if let Some(craft) = &mut self.0 {
-            craft.autopilot.start();
+            craft.drones.iter_mut().for_each(|d| d.autopilot.start());
         }
     }
 
     pub fn stop_mission(&mut self) {
         if let Some(craft) = &mut self.0 {
-            craft.autopilot.stop();
+            craft.drones.iter_mut().for_each(|d| d.autopilot.stop());
         }
     }
 
-    pub fn on_map(&self) -> Option<OnMap<'_>> {
-        let craft = self.0.as_ref()?;
+    /// Every drone, the first first. Only it has a trail.
+    pub fn on_map(&self) -> Vec<OnMap<'_>> {
+        let Some(craft) = &self.0 else {
+            return Vec::new();
+        };
         let flat = |v: Vec3| Vec2::new(v.x, v.z);
-        let position = flat(craft.state.position);
-        let gps = &craft.autopilot.gps;
-        Some(OnMap {
-            position,
-            believed: if gps.fix { gps.position } else { position },
-            nose: flat(craft.state.orientation * Vec3::NEG_Z).normalize_or_zero(),
-            trail: &craft.trail,
-        })
+        craft
+            .drones
+            .iter()
+            .enumerate()
+            .map(|(i, drone)| {
+                let position = flat(drone.state.position);
+                let gps = &drone.autopilot.gps;
+                OnMap {
+                    position,
+                    believed: if gps.fix { gps.position } else { position },
+                    nose: flat(drone.state.orientation * Vec3::NEG_Z).normalize_or_zero(),
+                    trail: if i == 0 { &craft.trail } else { &[] },
+                    crashed: drone.state.crashed,
+                }
+            })
+            .collect()
     }
 
     /// Where the drone is, and which way its nose points (radians).
     pub fn view(&self) -> Option<(Vec3, f32)> {
-        let state = &self.0.as_ref()?.state;
+        let state = &self.0.as_ref()?.drones[0].state;
         let forward = state.orientation * Vec3::NEG_Z;
         Some((state.position, (-forward.x).atan2(-forward.z)))
     }
@@ -288,6 +301,7 @@ pub struct OnMap<'a> {
     pub believed: Vec2,
     pub nose: Vec2,
     pub trail: &'a [Vec2],
+    pub crashed: bool,
 }
 
 /// Posts and the landing pad.
@@ -342,8 +356,8 @@ fn show_field(mode: Res<State<Mode>>, mut field: Query<&mut Visibility, With<Fie
     }
 }
 
-fn reset(build: Res<CurrentBuild>, mut flight: ResMut<Flight>) {
-    *flight = Flight::new(&build.0);
+fn reset(build: Res<CurrentBuild>, settings: Res<Settings>, mut flight: ResMut<Flight>) {
+    *flight = Flight::new(&build.0, settings.formation);
 }
 
 /// Reads the controls, runs the physics up to now, and poses the model.
@@ -375,8 +389,10 @@ pub fn fly(
             settings.faults = Faults::default();
         }
     }
-    if keys.just_pressed(KeyCode::KeyR) || pressed(GamepadButton::Start) {
-        *flight = Flight::new(&build.0);
+    // A changed swarm starts again on the pads.
+    let changed = flight.0.as_ref().is_some_and(|c| c.formation != settings.formation);
+    if changed || keys.just_pressed(KeyCode::KeyR) || pressed(GamepadButton::Start) {
+        *flight = Flight::new(&build.0, settings.formation);
     }
     let Some(craft) = &mut flight.0 else {
         return;
@@ -402,20 +418,23 @@ pub fn fly(
 
     craft.owed += dt;
     while craft.owed >= STEP {
-        let Craft { air, state, control, autopilot, gusts, .. } = craft;
-        craft.throttle = nav::tick(air, state, control, autopilot, gusts, sticks, &now);
+        craft.throttle = swarm::tick(&craft.air, &mut craft.drones, sticks, &now);
         // `tick` took this step's charge; take the rest of the speed-up.
-        craft.state.used_ah += craft.state.current * STEP * (settings.drain - 1.0) / 3600.0;
-        craft.log.record(&craft.state, craft.air.cells(), settings.drain);
-        craft.trace.record(&craft.state, &craft.control);
+        for Drone { state, .. } in &mut craft.drones {
+            state.used_ah += state.current * STEP * (settings.drain - 1.0) / 3600.0;
+        }
+        let lead = &craft.drones[0];
+        craft.log.record(&lead.state, craft.air.cells(), settings.drain);
+        craft.trace.record(&lead.state, &lead.control);
         craft.owed -= STEP;
     }
-    let here = Vec2::new(craft.state.position.x, craft.state.position.z);
+    let position = craft.drones[0].state.position;
+    let here = Vec2::new(position.x, position.z);
     if craft.trail.last().is_none_or(|p| p.distance(here) > 1.0) && craft.trail.len() < 3000 {
         craft.trail.push(here);
     }
 
-    let state = &craft.state;
+    let state = &craft.drones[0].state;
     for mut transform in &mut drone {
         transform.rotation = state.orientation;
         transform.translation = state.position - state.orientation * craft.air.centre_of_mass;
@@ -432,6 +451,19 @@ pub fn fly(
     let Some(frame) = find(FRAMES, &build.0.frame) else {
         return;
     };
+    // The rest of the swarm, drawn as outlines: red once crashed.
+    for other in &craft.drones[1..] {
+        let state = &other.state;
+        let model = state.position - state.orientation * craft.air.centre_of_mass;
+        let colour = if state.crashed { Color::srgb(1.0, 0.2, 0.15) } else { Color::srgb(0.4, 0.95, 0.6) };
+        let flat = state.orientation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        for hub in motor_positions(frame) {
+            let hub = model + state.orientation * (hub + Vec3::Y * 0.025);
+            gizmos.line(model, hub, colour);
+            gizmos.circle(Isometry3d::new(hub, flat), frame.wheelbase * 0.25, colour);
+        }
+    }
+
     let model = state.position - state.orientation * craft.air.centre_of_mass;
     let world = |local: Vec3| model + state.orientation * local;
     let flat = state.orientation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -472,10 +504,18 @@ fn draw_plan(gizmos: &mut Gizmos<Overlay>, settings: &Settings, craft: &Craft) {
         let at = Vec3::new(centre.x, 0.05, centre.y);
         gizmos.circle(Isometry3d::new(at, flat), radius, Color::srgb(1.0, 0.3, 0.25));
     }
-    let gps = &craft.autopilot.gps;
-    let believed = Vec3::new(gps.position.x, craft.state.position.y, gps.position.y);
-    if gps.fix && believed.distance(craft.state.position) > 1.5 {
-        gizmos.sphere(Isometry3d::from_translation(believed), 0.2, Color::srgb(0.95, 0.35, 0.85));
+    for drone in &craft.drones {
+        let gps = &drone.autopilot.gps;
+        let believed = Vec3::new(gps.position.x, drone.state.position.y, gps.position.y);
+        if gps.fix && believed.distance(drone.state.position) > 1.5 {
+            gizmos.sphere(Isometry3d::from_translation(believed), 0.2, Color::srgb(0.95, 0.35, 0.85));
+        }
+    }
+    if craft.drones.len() > 1 {
+        for drone in &craft.drones {
+            let pad = Vec3::new(drone.autopilot.home.x, 0.01, drone.autopilot.home.y);
+            gizmos.circle(Isometry3d::new(pad, flat), 0.35, Color::srgb(0.35, 0.7, 1.0));
+        }
     }
 }
 
@@ -535,7 +575,8 @@ pub fn panel(
         }
         return false;
     };
-    let state = &craft.state;
+    let lead = &craft.drones[0];
+    let state = &lead.state;
     let Some(gauge) = flight.gauge() else {
         return false;
     };
@@ -555,15 +596,26 @@ pub fn panel(
     if !settings.sensors.perfect {
         ui.colored_label(orange, "Flying on imperfect sensors.");
     }
-    let autopilot = &craft.autopilot;
+    if craft.drones.len() > 1 {
+        let crashed = craft.drones.iter().filter(|d| d.state.crashed).count();
+        ui.label(format!("Swarm of {}, {crashed} crashed. Readouts are drone 1's.", craft.drones.len()));
+    }
+    let autopilot = &lead.autopilot;
     let here = Vec2::new(state.position.x, state.position.z);
-    if settings.signals.jam_radio && settings.signals.reaches(here) {
+    if settings.signals.deaf(here) {
         ui.colored_label(orange, "Radio jammed: your sticks are not heard.");
     }
     if autopilot.gps.distrusted {
-        ui.colored_label(orange, "GPS jumped: ignoring it.");
-    } else if !autopilot.gps.fix && settings.signals.jam_gps {
-        ui.colored_label(orange, "No GPS.");
+        ui.colored_label(orange, "GPS looks false: ignoring it.");
+    }
+    let stand_in = match autopilot.gps.source {
+        _ if !autopilot.gps.fix => settings.signals.jam_gps.then_some("No GPS."),
+        Source::Camera => Some("Navigating by camera: position drifts."),
+        Source::Teammate => Some("Position from a teammate."),
+        Source::Gps => None,
+    };
+    if let Some(text) = stand_in {
+        ui.colored_label(orange, text);
     }
     if autopilot.task != Task::Manual {
         ui.strong(autopilot.status());

@@ -15,6 +15,7 @@ mod physics {
     pub mod pid;
     pub mod power;
     pub mod rotor;
+    pub mod swarm;
     pub mod tunnel;
 }
 mod tune;
@@ -260,7 +261,7 @@ fn side_panel(
                     let mut edited = flying.clone();
                     let pad = pads.iter().next().map(|(pad, name)| (name.map_or("Gamepad", Name::as_str), pad));
                     if fly::panel(ui, &mut edited, &flight, &report.0.missing, pad) {
-                        *flight = fly::Flight::new(&build.0);
+                        *flight = fly::Flight::new(&build.0, flying.formation);
                     }
                     flying.set_if_neq(edited);
                 }

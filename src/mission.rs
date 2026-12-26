@@ -7,7 +7,8 @@ use crate::chart::{BLUE, GREEN, GREY, ORANGE};
 use crate::fly::{Flight, Settings};
 use crate::physics::drone::Build;
 use crate::physics::flight::POSTS;
-use crate::physics::nav::{self, Conditions, Failsafe, Mission, Preview, Signals, Waypoint};
+use crate::physics::nav::{Conditions, Failsafe, HOP_REACH, Mission, Signals, Waypoint};
+use crate::physics::swarm::{self, Formation, MAX_DRONES, Report, Shape};
 
 pub const RED: Color32 = Color32::from_rgb(255, 90, 70);
 const PINK: Color32 = Color32::from_rgb(235, 90, 220);
@@ -15,7 +16,7 @@ const PINK: Color32 = Color32::from_rgb(235, 90, 220);
 const FIELD: f32 = 110.0;
 
 /// The last simulation, and what it was made with.
-pub type Simulated = Option<(Build, Conditions, Preview)>;
+pub type Simulated = Option<(Build, Conditions, Report)>;
 
 pub fn mission_tab(ui: &mut egui::Ui, settings: &mut Settings, flight: &mut Flight, build: &Build, simulated: &mut Simulated) {
     map(ui, settings, flight, simulated.as_ref().map(|s| &s.2));
@@ -30,35 +31,27 @@ pub fn mission_tab(ui: &mut egui::Ui, settings: &mut Settings, flight: &mut Flig
         ui.add(egui::Slider::new(&mut settings.map_width, 60.0..=2.0 * FIELD).suffix(" m").max_decimals(0));
     });
 
+    swarm_controls(ui, &mut settings.formation);
+
     let ready = !settings.mission.points.is_empty();
     ui.horizontal(|ui| {
         if ui.add_enabled(ready, egui::Button::new("Simulate")).on_hover_text("Fly it ahead of time, with the present wind, faults and jammers.").clicked() {
             let now = settings.conditions();
-            *simulated = nav::preview(build, &now).map(|preview| (build.clone(), now, preview));
+            *simulated = swarm::preview(build, &now).map(|report| (build.clone(), now, report));
         }
-        if ui.add_enabled(ready, egui::Button::new("Fly it")).on_hover_text("Puts a fresh drone on the pad and starts.").clicked() {
-            *flight = Flight::new(build);
+        if ui.add_enabled(ready, egui::Button::new("Fly it")).on_hover_text("Puts fresh drones on the pads and starts.").clicked() {
+            *flight = Flight::new(build, settings.formation);
             flight.start_mission();
         }
         if ui.button("Stop").on_hover_text("You take over. Moving a stick does the same.").clicked() {
             flight.stop_mission();
         }
     });
-    if let Some((built, with, result)) = simulated {
+    if let Some((built, with, report)) = simulated {
         if *built != *build || *with != settings.conditions() {
             ui.colored_label(ORANGE, "Something changed since this simulation.");
         }
-        let colour = if result.outcome == "Route flown" { GREEN } else { RED };
-        ui.colored_label(colour, &result.outcome);
-        ui.label(format!(
-            "{} of {} points, {}:{:02}, {:.0} % battery left\nEnds {:.0} m from home",
-            result.reached,
-            with.mission.points.len(),
-            result.seconds as u32 / 60,
-            result.seconds as u32 % 60,
-            result.charge.max(0.0) * 100.0,
-            result.from_home,
-        ));
+        results(ui, report, with.mission.points.len());
     }
     ui.separator();
 
@@ -94,7 +87,63 @@ pub fn mission_tab(ui: &mut egui::Ui, settings: &mut Settings, flight: &mut Flig
     ui.label(format!("Route: {} point{plural}, {:.0} m", mission.points.len(), mission.length()));
 }
 
-fn map(ui: &mut egui::Ui, settings: &mut Settings, flight: &Flight, preview: Option<&Preview>) {
+fn swarm_controls(ui: &mut egui::Ui, formation: &mut Formation) {
+    ui.checkbox(&mut formation.swarm, "Swarm mode").on_hover_text("Several drones fly the route side by side. Broken motors and props affect drone 1 only.");
+    if !formation.swarm {
+        return;
+    }
+    egui::Grid::new("swarm").num_columns(2).show(ui, |ui| {
+        ui.label("Drones");
+        ui.add(egui::Slider::new(&mut formation.count, 2..=MAX_DRONES));
+        ui.end_row();
+        ui.label("Formation");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut formation.shape, Shape::Vee, "V");
+            ui.selectable_value(&mut formation.shape, Shape::Line, "line");
+            ui.selectable_value(&mut formation.shape, Shape::Grid, "grid");
+        });
+        ui.end_row();
+        ui.label("Spacing");
+        ui.add(egui::Slider::new(&mut formation.spacing, 1.0..=8.0).suffix(" m").max_decimals(1));
+        ui.end_row();
+    });
+}
+
+fn results(ui: &mut egui::Ui, report: &Report, points: usize) {
+    let flown = |outcome: &str| outcome == "Route flown";
+    let time = |seconds: f32| format!("{}:{:02}", seconds as u32 / 60, seconds as u32 % 60);
+    if let [only] = &report.drones[..] {
+        ui.colored_label(if flown(&only.outcome) { GREEN } else { RED }, &only.outcome);
+        ui.label(format!(
+            "{} of {points} points, {}, {:.0} % battery left\nEnds {:.0} m from home",
+            only.reached,
+            time(only.seconds),
+            only.charge.max(0.0) * 100.0,
+            only.from_home,
+        ));
+        return;
+    }
+    let done = report.drones.iter().filter(|d| flown(&d.outcome)).count();
+    let colour = if done == report.drones.len() { GREEN } else { RED };
+    ui.colored_label(colour, format!("{done} of {} drones flew the route", report.drones.len()));
+    ui.label(format!("Closest two came: {:.1} m", report.closest));
+    egui::Grid::new("fleet").num_columns(4).striped(true).show(ui, |ui| {
+        for heading in ["Drone", "Result", "Battery", "Off pad"] {
+            ui.small(heading);
+        }
+        ui.end_row();
+        for (i, drone) in report.drones.iter().enumerate() {
+            ui.label(format!("{}", i + 1));
+            ui.colored_label(if flown(&drone.outcome) { GREEN } else { RED }, &drone.outcome)
+                .on_hover_text(format!("{} of {points} points, {}", drone.reached, time(drone.seconds)));
+            ui.label(format!("{:.0} %", drone.charge.max(0.0) * 100.0));
+            ui.label(format!("{:.0} m", drone.from_home));
+            ui.end_row();
+        }
+    });
+}
+
+fn map(ui: &mut egui::Ui, settings: &mut Settings, flight: &Flight, report: Option<&Report>) {
     let side = 290.0;
     let (response, painter) = ui.allocate_painter(egui::Vec2::splat(side), egui::Sense::click_and_drag());
     let area = response.rect;
@@ -150,11 +199,19 @@ fn map(ui: &mut egui::Ui, settings: &mut Settings, flight: &Flight, preview: Opt
     }
     if let Some((centre, radius)) = settings.signals.area {
         painter.circle(screen(centre), radius * scale, RED.gamma_multiply(0.15), Stroke::new(1.0, RED));
+        if settings.signals.jam_radio && settings.signals.hop_radio {
+            // How far the radio jamming still gets through frequency hopping.
+            painter.circle_stroke(screen(centre), radius * HOP_REACH * scale, Stroke::new(1.0, RED.gamma_multiply(0.6)));
+        }
     }
     for (x, z) in POSTS {
         painter.circle_filled(screen(Vec2::new(x, z)), 2.0, ORANGE);
     }
-    painter.rect_filled(egui::Rect::from_center_size(screen(Vec2::ZERO), egui::Vec2::splat(8.0)), 1.0, BLUE);
+    let pads = settings.formation.places();
+    let size = if pads.len() == 1 { 8.0 } else { 4.0 };
+    for pad in pads {
+        painter.rect_filled(egui::Rect::from_center_size(screen(pad), egui::Vec2::splat(size)), 1.0, BLUE);
+    }
 
     let line = |points: Vec<Pos2>, width, colour| painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
     let mission = &settings.mission;
@@ -163,14 +220,15 @@ fn map(ui: &mut egui::Ui, settings: &mut Settings, flight: &Flight, preview: Opt
         route.push(screen(Vec2::ZERO));
     }
     line(route, 1.0, GREY);
-    if let Some(preview) = preview {
-        line(preview.track.iter().map(|&p| screen(p)).collect(), 1.5, BLUE);
+    for drone in report.iter().flat_map(|r| &r.drones) {
+        line(drone.track.iter().map(|&p| screen(p)).collect(), 1.5, BLUE);
     }
-    if let Some(on_map) = flight.on_map() {
+    for on_map in flight.on_map() {
         line(on_map.trail.iter().map(|&p| screen(p)).collect(), 1.5, GREEN);
         let at = screen(on_map.position);
-        painter.circle_filled(at, 4.0, GREEN);
-        painter.line_segment([at, at + egui::vec2(on_map.nose.x, on_map.nose.y) * 11.0], Stroke::new(2.0, GREEN));
+        let colour = if on_map.crashed { RED } else { GREEN };
+        painter.circle_filled(at, 4.0, colour);
+        painter.line_segment([at, at + egui::vec2(on_map.nose.x, on_map.nose.y) * 11.0], Stroke::new(2.0, colour));
         if on_map.believed.distance(on_map.position) > 1.5 {
             painter.circle_stroke(screen(on_map.believed), 5.0, Stroke::new(1.5, PINK));
         }
@@ -205,11 +263,9 @@ pub fn signals_tab(ui: &mut egui::Ui, signals: &mut Signals) {
             };
             slider("Push by", egui::Slider::new(&mut signals.spoof_distance, 0.0..=60.0).suffix(" m"));
             slider("Towards", egui::Slider::new(&mut signals.spoof_bearing, 0.0..=360.0).suffix("°"));
-            slider("Pull speed", egui::Slider::new(&mut signals.spoof_speed, 0.5..=200.0).logarithmic(true).suffix(" m/s"));
+            slider("Pull speed", egui::Slider::new(&mut signals.spoof_speed, 0.1..=200.0).logarithmic(true).suffix(" m/s"));
         });
     });
-    ui.checkbox(&mut signals.check_gps, "Defence: reject position jumps")
-        .on_hover_text("Catches a fast false signal. Try a slow one.");
     ui.separator();
     ui.strong("Where the attacks reach");
     ui.horizontal(|ui| {
@@ -229,5 +285,27 @@ pub fn signals_tab(ui: &mut egui::Ui, signals: &mut Signals) {
     }
     if ui.button("Stop all attacks").clicked() {
         (signals.jam_radio, signals.jam_gps, signals.spoof) = (false, false, false);
+    }
+    ui.separator();
+    countermeasures(ui, signals);
+}
+
+/// What the drone can do to carry on with the mission instead of giving up.
+fn countermeasures(ui: &mut egui::Ui, signals: &mut Signals) {
+    ui.strong("Countermeasures");
+    ui.checkbox(&mut signals.hop_radio, "Frequency-hopping radio")
+        .on_hover_text("Against radio jamming: the jammer has to be twice as close. No help if it reaches everywhere.");
+    ui.checkbox(&mut signals.check_gps, "Reject GPS position jumps")
+        .on_hover_text("Against spoofing: catches a fast false signal. Try a slow one.");
+    ui.checkbox(&mut signals.cross_check, "Check GPS against the camera")
+        .on_hover_text("Against spoofing: a downward camera sees how fast the ground really goes by. Catches slow pulls, not creeping ones.");
+    ui.checkbox(&mut signals.camera_nav, "Navigate by camera without GPS")
+        .on_hover_text("Against GPS jamming and caught spoofing: carry on, drifting a little more the further it goes.");
+    ui.checkbox(&mut signals.share_position, "Swarm shares position")
+        .on_hover_text("Swarm mode: a drone with GPS tells the others where they are. If it is fooled, so are they.");
+    if ui.button("Protect the mission").on_hover_text("All of the above, and carry on if the radio is lost.").clicked() {
+        (signals.hop_radio, signals.check_gps, signals.cross_check) = (true, true, true);
+        (signals.camera_nav, signals.share_position) = (true, true);
+        signals.failsafe = Failsafe::CarryOn;
     }
 }
