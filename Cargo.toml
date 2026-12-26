@@ -2,6 +2,10 @@
 name = "drone_sim"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.97.1"
+description = "Educational quadcopter simulator: build one, watch the air, fly it, break it."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tomasamado97/drone_sim"
 
 [dependencies]
 bevy = "0.20.1"
