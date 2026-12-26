@@ -63,6 +63,11 @@ impl Default for Noise {
 }
 
 impl Noise {
+    /// A different run of numbers for each `number`. 0 is the default.
+    pub fn seeded(number: usize) -> Self {
+        Noise(Noise::default().0 ^ (number as u32).wrapping_mul(0x9E37_79B9))
+    }
+
     /// -1 to 1, evenly spread.
     pub fn sample(&mut self) -> f32 {
         // xorshift

@@ -6,17 +6,27 @@
 
 use bevy::math::{Vec2, Vec3};
 
-use super::drone::{Build, GRAVITY};
+use super::drone::GRAVITY;
 use super::faults::{Faults, Noise, Sensors};
-use super::flight::{self, Airframe, Gusts, STEP, State};
-use super::pid::{Controller, Gains, MAX_TILT, Sticks};
+use super::flight::State;
+use super::pid::{Gains, MAX_TILT, Sticks};
+use super::swarm::Formation;
 
 /// Height for flying home, over the posts.
 const RETURN_HEIGHT: f32 = 5.0;
+/// Longest a drone waits at a route point for the rest of its swarm (s).
+const SWARM_PATIENCE: f32 = 10.0;
 /// Seconds without GPS before the autopilot gives up and lands.
 const GPS_PATIENCE: f32 = 5.0;
 /// A position this far from where the drone expected to be is not believed (m).
 const JUMP_LIMIT: f32 = 3.0;
+/// How much further out it may expect to be for each second without GPS (m/s).
+const DRIFT_ALLOWANCE: f32 = 0.25;
+/// GPS speed this far from the camera's, averaged over a couple of seconds, is not believed (m/s).
+const DOUBT_LIMIT: f32 = 0.3;
+/// A frequency-hopping radio is only drowned this close to the jammer, as a share of its reach.
+// ponytail: a flat share of the radius; model signal strength against distance if it ever matters.
+pub const HOP_REACH: f32 = 0.5;
 
 /// What the drone does when it can no longer hear the pilot.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,6 +54,14 @@ pub struct Signals {
     pub failsafe: Failsafe,
     /// Reject GPS positions that jump.
     pub check_gps: bool,
+    /// The radio changes frequency all the time, so a jammer has to be closer.
+    pub hop_radio: bool,
+    /// Compare GPS with the ground seen going by, and reject it if they disagree.
+    pub cross_check: bool,
+    /// Without usable GPS, carry on by watching the ground go by.
+    pub camera_nav: bool,
+    /// In a swarm, drones with GPS tell the others where they are.
+    pub share_position: bool,
 }
 
 impl Default for Signals {
@@ -58,6 +76,10 @@ impl Default for Signals {
             area: None,
             failsafe: Failsafe::ReturnHome,
             check_gps: false,
+            hop_radio: false,
+            cross_check: false,
+            camera_nav: false,
+            share_position: false,
         }
     }
 }
@@ -65,6 +87,12 @@ impl Default for Signals {
 impl Signals {
     pub fn reaches(&self, at: Vec2) -> bool {
         self.area.is_none_or(|(centre, radius)| at.distance(centre) <= radius)
+    }
+
+    /// The drone here cannot hear the pilot or its teammates.
+    pub fn deaf(&self, at: Vec2) -> bool {
+        let share = if self.hop_radio { HOP_REACH } else { 1.0 };
+        self.jam_radio && self.area.is_none_or(|(centre, radius)| at.distance(centre) <= radius * share)
     }
 }
 
@@ -108,22 +136,45 @@ impl Mission {
     }
 }
 
-/// The receiver. Ten readings a second, a little noisy.
+/// Where the position in use comes from.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Source {
+    #[default]
+    Gps,
+    Teammate,
+    Camera,
+}
+
+/// Where the drone thinks it is: its GPS receiver (ten readings a second, a little noisy),
+/// or a countermeasure standing in for it.
 #[derive(Default)]
-pub struct Gps {
+pub struct Position {
     pub position: Vec2,
     pub velocity: Vec2,
     pub fix: bool,
-    /// The check has caught a false signal and ignores GPS from now on.
+    pub source: Source,
+    /// A check has caught a false signal and GPS is ignored from now on.
     pub distrusted: bool,
     /// How far the spoofer has pushed the position.
     offset: Vec2,
     wait: f32,
     noise: Noise,
+    /// How far GPS speed has been disagreeing with the camera's.
+    doubt: Vec2,
+    /// Seconds spent going by the camera alone.
+    blind: f32,
+    /// The camera's steady error, m/s.
+    bias: Vec2,
 }
 
-impl Gps {
-    fn update(&mut self, truth: Vec2, velocity: Vec2, signals: &Signals, dt: f32) {
+impl Position {
+    /// Its own GPS, believed.
+    pub fn own_gps(&self) -> bool {
+        self.fix && self.source == Source::Gps
+    }
+
+    /// `shared` is how far out a teammate's GPS is, if one can help.
+    fn update(&mut self, truth: Vec2, velocity: Vec2, signals: &Signals, shared: Option<Vec2>, dt: f32) {
         let reached = signals.reaches(truth);
         let before = self.offset;
         if signals.spoof && reached {
@@ -133,7 +184,7 @@ impl Gps {
         } else {
             self.offset = Vec2::ZERO; // the real signal is back
         }
-        if !signals.check_gps {
+        if !signals.check_gps && !signals.cross_check {
             self.distrusted = false;
         }
 
@@ -143,19 +194,43 @@ impl Gps {
             return;
         }
         self.wait += 0.1;
-        if signals.jam_gps && reached {
-            self.fix = false;
-            return;
-        }
+        // The downward camera has no radio signal to attack, but it is a little wrong.
+        let seen = Vec2::from_angle(0.008).rotate(velocity) * 1.004 + self.bias;
         let mut jitter = |size: f32| Vec2::new(self.noise.sample(), self.noise.sample()) * size;
-        let position = truth + self.offset + jitter(0.4);
-        let drifting = if self.offset == before { Vec2::ZERO } else { (self.offset - before).normalize() * signals.spoof_speed };
-        // A spoofer fakes the speed to match, or it would be caught at once.
-        let speed = velocity + jitter(0.1) + drifting;
-        if signals.check_gps && self.fix && position.distance(self.position) > JUMP_LIMIT {
-            self.distrusted = true;
+        if signals.jam_gps && reached {
+            self.doubt = Vec2::ZERO;
+        } else {
+            let position = truth + self.offset + jitter(0.4);
+            let drifting = if self.offset == before { Vec2::ZERO } else { (self.offset - before).normalize() * signals.spoof_speed };
+            // A spoofer fakes the speed to match, or it would be caught at once.
+            let speed = velocity + jitter(0.1) + drifting;
+            if signals.cross_check {
+                self.doubt += (speed - seen - self.doubt) * 0.05;
+                self.distrusted |= self.doubt.length() > DOUBT_LIMIT;
+            }
+            let allowed = JUMP_LIMIT + DRIFT_ALLOWANCE * self.blind;
+            if (signals.check_gps || signals.cross_check) && self.fix && position.distance(self.position) > allowed {
+                self.distrusted = true;
+            }
+            if !self.distrusted {
+                (self.position, self.velocity, self.fix) = (position, speed, true);
+                (self.source, self.blind) = (Source::Gps, 0.0);
+                return;
+            }
         }
-        (self.position, self.velocity, self.fix) = (position, speed, !self.distrusted);
+
+        // No usable GPS: the next best thing.
+        if let Some(error) = shared.filter(|_| signals.share_position && !signals.deaf(truth)) {
+            // Measured from the teammate, so it is as wrong as the teammate is.
+            (self.position, self.velocity) = (truth + error + jitter(0.5), velocity + jitter(0.2));
+            (self.source, self.fix, self.blind) = (Source::Teammate, true, 0.0);
+        } else if signals.camera_nav {
+            self.velocity = seen;
+            (self.source, self.fix) = (Source::Camera, true);
+            self.blind += 0.1;
+        } else {
+            self.fix = false;
+        }
     }
 }
 
@@ -176,11 +251,17 @@ pub enum Task {
 #[derive(Default)]
 pub struct Autopilot {
     pub task: Task,
-    pub gps: Gps,
+    pub gps: Position,
+    /// This drone's pad. In a swarm it flies the route this far to the side.
+    pub home: Vec2,
     /// Why the autopilot changed its plan, if it did.
     pub why: &'static str,
     /// Route points reached.
     pub reached: usize,
+    /// Seconds spent at the present point, once there.
+    pub arrived: Option<f32>,
+    /// Teammates are still on their way to it.
+    pub hold: bool,
     /// Extra push that builds up against wind, m/s^2.
     integral: Vec2,
     lost_for: f32,
@@ -192,8 +273,20 @@ fn flat(v: Vec3) -> Vec2 {
 }
 
 impl Autopilot {
+    /// For the drone on the pad at `home`. `number` makes its errors its own.
+    pub fn new(home: Vec2, number: usize) -> Self {
+        let gps = Position {
+            position: home,
+            noise: Noise::seeded(number),
+            bias: Vec2::from_angle(1.0 + 2.4 * number as f32) * 0.04,
+            ..Default::default()
+        };
+        Autopilot { gps, home, ..Default::default() }
+    }
+
     pub fn start(&mut self) {
         (self.task, self.why, self.reached, self.integral) = (Task::Takeoff, "", 0, Vec2::ZERO);
+        (self.arrived, self.hold) = (None, false);
     }
 
     pub fn stop(&mut self) {
@@ -234,10 +327,18 @@ impl Autopilot {
     }
 
     /// Decides the sticks for this step: the pilot's, or its own. True if its own.
-    pub fn update(&mut self, state: &State, pilot: Sticks, mission: &Mission, signals: &Signals, dt: f32) -> (Sticks, bool) {
+    pub fn update(
+        &mut self,
+        state: &State,
+        pilot: Sticks,
+        mission: &Mission,
+        signals: &Signals,
+        shared: Option<Vec2>,
+        dt: f32,
+    ) -> (Sticks, bool) {
         let truth = flat(state.position);
-        self.gps.update(truth, flat(state.velocity), signals, dt);
-        let deaf = signals.jam_radio && signals.reaches(truth);
+        self.gps.update(truth, flat(state.velocity), signals, shared, dt);
+        let deaf = signals.deaf(truth);
 
         // The pilot takes over by moving a stick, if the drone can hear it.
         let moved = [pilot.pitch, pilot.roll, pilot.yaw, pilot.climb].iter().any(|v| v.abs() > 0.2);
@@ -266,9 +367,15 @@ impl Autopilot {
             match mission.points.get(i) {
                 Some(point) => {
                     self.height = point.height;
-                    let there = self.gps.fix && self.gps.position.distance(point.at) < 1.5;
+                    let there = self.gps.fix && self.gps.position.distance(point.at + self.home) < 1.5;
                     if there && (state.position.y - point.height).abs() < 1.0 {
-                        (self.task, self.reached) = (Task::Goto(i + 1), i + 1);
+                        self.arrived.get_or_insert(0.0);
+                    }
+                    if let Some(waited) = &mut self.arrived {
+                        *waited += dt;
+                        if !self.hold || *waited > SWARM_PATIENCE {
+                            (self.task, self.reached, self.arrived) = (Task::Goto(i + 1), i + 1, None);
+                        }
                     }
                 }
                 None if mission.return_home => self.task = Task::Return,
@@ -277,14 +384,14 @@ impl Autopilot {
         }
 
         let target = match self.task {
-            Task::Goto(i) => mission.points.get(i).map(|p| p.at),
+            Task::Goto(i) => mission.points.get(i).map(|p| p.at + self.home),
             Task::Hold(at) | Task::Land(at) => Some(at),
             Task::Return => {
                 self.height = RETURN_HEIGHT;
-                if self.gps.fix && self.gps.position.length() < 1.0 {
-                    self.task = Task::Land(Vec2::ZERO);
+                if self.gps.fix && self.gps.position.distance(self.home) < 1.0 {
+                    self.task = Task::Land(self.home);
                 }
-                Some(Vec2::ZERO)
+                Some(self.home)
             }
             _ => None,
         };
@@ -346,6 +453,7 @@ pub struct Conditions {
     pub faults: Faults,
     pub signals: Signals,
     pub mission: Mission,
+    pub formation: Formation,
     /// Mean wind, m/s.
     pub wind: Vec3,
     pub gusts: f32,
@@ -353,81 +461,11 @@ pub struct Conditions {
     pub hold_altitude: bool,
 }
 
-/// One physics step of autopilot, flight controller and drone. Returns the throttles.
-pub fn tick(
-    air: &Airframe,
-    state: &mut State,
-    control: &mut Controller,
-    autopilot: &mut Autopilot,
-    gusts: &mut Gusts,
-    pilot: Sticks,
-    now: &Conditions,
-) -> [f32; 4] {
-    (control.gains, control.sensors, state.faults) = (now.gains, now.sensors, now.faults);
-    let (sticks, own) = autopilot.update(state, pilot, &now.mission, &now.signals, STEP);
-    // The autopilot needs the flight controller and altitude hold.
-    let throttle = control.update(air, state, sticks, own || now.stabilise, own || now.hold_altitude, STEP);
-    let wind = gusts.wind(now.wind, now.gusts, STEP);
-    flight::step(air, state, throttle, wind, STEP);
-    throttle
-}
-
-/// How a route went when flown ahead of time.
-pub struct Preview {
-    /// Where it really flew, twice a second.
-    pub track: Vec<Vec2>,
-    pub seconds: f32,
-    /// Charge left at the end, 1 is full.
-    pub charge: f32,
-    pub reached: usize,
-    /// Metres from home at the end.
-    pub from_home: f32,
-    pub outcome: String,
-}
-
-/// Flies the whole route now, as fast as the computer can.
-pub fn preview(build: &Build, now: &Conditions) -> Option<Preview> {
-    let air = Airframe::loaded(build, &now.faults)?;
-    let mut state = air.at_rest();
-    let (mut control, mut autopilot, mut gusts) = (Controller::default(), Autopilot::default(), Gusts::default());
-    autopilot.start();
-    let mut track = vec![Vec2::ZERO];
-    let mut steps = 0_u32;
-    let limit = (20.0 * 60.0 / STEP) as u32;
-    while steps < limit && !state.crashed && autopilot.task != Task::Done {
-        tick(&air, &mut state, &mut control, &mut autopilot, &mut gusts, Sticks::default(), now);
-        steps += 1;
-        if steps % 1000 == 0 {
-            track.push(flat(state.position));
-        }
-        // Still on the pad after a while: it is not going to take off.
-        if steps as f32 * STEP > 5.0 && autopilot.task == Task::Takeoff && state.on_ground {
-            break;
-        }
-    }
-    track.push(flat(state.position));
-    let outcome = if state.crashed {
-        "Crashed".into()
-    } else if autopilot.task != Task::Done {
-        "Did not finish".into()
-    } else if !autopilot.why.is_empty() {
-        format!("Cut short: {}", autopilot.why)
-    } else {
-        "Route flown".into()
-    };
-    Some(Preview {
-        track,
-        seconds: steps as f32 * STEP,
-        charge: air.charge(state.used_ah),
-        reached: autopilot.reached,
-        from_home: flat(state.position).length(),
-        outcome,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::drone::Build;
+    use crate::physics::swarm::{self, Preview};
 
     fn conditions(signals: Signals) -> Conditions {
         Conditions {
@@ -436,6 +474,7 @@ mod tests {
             faults: Faults::default(),
             signals,
             mission: Mission::example(),
+            formation: Formation::default(),
             wind: Vec3::ZERO,
             gusts: 0.0,
             stabilise: true,
@@ -444,7 +483,7 @@ mod tests {
     }
 
     fn run(now: &Conditions) -> Preview {
-        let preview = preview(&Build::example(), now).unwrap();
+        let preview = swarm::preview(&Build::example(), now).unwrap().drones.remove(0);
         println!(
             "{}: {} points, {:.0} s, {:.0} % left, ends {:.1} m from home",
             preview.outcome, preview.reached, preview.seconds, preview.charge * 100.0, preview.from_home
@@ -518,5 +557,54 @@ mod tests {
         let fooled = run(&conditions(Signals { spoof: true, check_gps: true, spoof_speed: 1.0, ..Default::default() }));
         assert_eq!(fooled.outcome, "Route flown");
         assert!(fooled.from_home > 15.0);
+    }
+
+    #[test]
+    fn camera_navigation_finishes_the_route_under_gps_jamming() {
+        for area in [None, Some((Vec2::new(30.0, -40.0), 15.0))] {
+            let flown = run(&conditions(Signals { jam_gps: true, camera_nav: true, area, ..Default::default() }));
+            assert_eq!(flown.outcome, "Route flown");
+            assert_eq!(flown.reached, 3);
+            assert!(flown.from_home < 8.0, "{}", flown.from_home); // it drifts, but not far
+        }
+    }
+
+    #[test]
+    fn the_camera_check_catches_a_slow_pull_and_the_route_is_still_flown() {
+        for spoof_speed in [0.5, 1.0, 5.0, 200.0] {
+            let signals = Signals { spoof: true, spoof_speed, cross_check: true, camera_nav: true, ..Default::default() };
+            let flown = run(&conditions(signals));
+            assert_eq!(flown.outcome, "Route flown", "{spoof_speed}");
+            assert!(flown.from_home < 8.0, "{spoof_speed}: {}", flown.from_home);
+        }
+    }
+
+    #[test]
+    fn a_pull_slower_than_the_camera_errors_is_not_noticed() {
+        let caught = |spoof_speed| {
+            let signals = Signals { spoof: true, spoof_speed, cross_check: true, ..Default::default() };
+            let mut gps = Position::default();
+            for _ in 0..(60.0 / 0.01) as u32 {
+                gps.update(Vec2::ZERO, Vec2::ZERO, &signals, None, 0.01);
+            }
+            gps.distrusted
+        };
+        assert!(caught(0.5));
+        assert!(!caught(0.1));
+    }
+
+    #[test]
+    fn the_camera_check_stays_quiet_without_an_attack_even_at_full_speed() {
+        let mut now = conditions(Signals { cross_check: true, ..Default::default() });
+        (now.mission.speed, now.wind, now.gusts) = (15.0, Vec3::new(5.0, 0.0, 3.0), 2.0);
+        assert_eq!(run(&now).outcome, "Route flown"); // a false alarm would cut it short
+    }
+
+    #[test]
+    fn frequency_hopping_shrinks_where_the_radio_is_drowned() {
+        let area = Some((Vec2::new(0.0, -25.0), 10.0));
+        let signals = Signals { jam_radio: true, hop_radio: true, area, ..Default::default() };
+        assert!(!signals.deaf(Vec2::new(0.0, -18.0)));
+        assert!(signals.deaf(Vec2::new(0.0, -24.0)));
     }
 }

@@ -3,8 +3,8 @@
 An educational quadcopter simulator written in Rust with [Bevy](https://bevyengine.org).
 
 Build a drone part by part, watch the air move around it in a GPU fluid simulation, fly it,
-tune its flight controller, drain its battery, break it, jam it, spoof its GPS, and plan
-missions for it. All the physics is written from scratch (no physics engine), so you can read
+tune its flight controller, drain its battery, break it, jam it, spoof its GPS, help it fight
+back, and plan missions for it or for a whole swarm. All the physics is written from scratch (no physics engine), so you can read
 how each thing works.
 
 ![Building a drone](docs/build.jpg)
@@ -116,8 +116,8 @@ tabs:
 | **Efficiency** | Grams lifted per watt, and range against forward speed |
 | **Faults** | Weak or dead motors, broken propellers, extra off-centre weight |
 | **Sensors** | Gyro noise and drift, accelerometer noise, and charts of real motion against what the controller senses |
-| **Mission** | A map for planning a route, simulating it and flying it |
-| **Signals** | Radio jamming, GPS jamming, GPS spoofing, failsafes and a defence |
+| **Mission** | A map for planning a route, simulating it and flying it, alone or as a swarm |
+| **Signals** | Radio jamming, GPS jamming, GPS spoofing, failsafes and countermeasures |
 
 ### Mission planner
 
@@ -134,6 +134,20 @@ them. Set each point's height, the cruise speed, and whether to come home at the
 The map is an invented field, not a real place. Orange dots are 3 m posts, and the autopilot
 does not avoid them. Routes are not saved when you close the app.
 
+### Swarm mode
+
+Tick **Swarm mode** on the **Mission** tab to send 2 to 12 copies of your drone along the route,
+in a V, a line or a grid, with the spacing you choose. **Simulate** reports how many flew the
+whole route, the closest any two came, and each drone's result, battery and distance from its
+pad. **Fly it** shows them all in the air. The camera and instruments follow drone 1.
+
+- Each drone has its own pad and flies the route that far to the side.
+- They take route points together: each waits (up to 10 s) for the others it can still hear.
+- Drones that touch crash.
+- They all feel the same gusts, and there is no downwash between them.
+- Broken motors and props affect drone 1 only, so you can see the rest carry on. Extra weight is
+  carried by all.
+
 ### Jamming and spoofing
 
 On the **Signals** tab, attacks can reach everywhere or only inside a circle that you place on
@@ -145,8 +159,20 @@ the mission map.
 | GPS jammed | The autopilot has no position. It waits 5 s, then lands where it is. Manual flying still works |
 | GPS spoofed | Believes the false position, flies to the wrong place and reports success |
 
-The optional defence rejects GPS positions that jump. It catches a fast spoofer and is fooled
-by a slow one.
+#### Countermeasures
+
+With these the drone can finish the mission instead of landing or going home. All are off until
+you tick them, and **Protect the mission** turns on the lot.
+
+| Countermeasure | Against | What it does | Where it fails |
+|---|---|---|---|
+| Frequency-hopping radio | Radio jamming | The jammer only gets through at half the distance | No help if it reaches everywhere |
+| Reject position jumps | Spoofing | Ignores GPS that leaps | A slow pull passes |
+| Check GPS against the camera | Spoofing | Compares GPS speed with the ground seen going by | A pull slower than about 0.3 m/s can pass |
+| Navigate by camera without GPS | GPS jamming, caught spoofing | Carries on from the last trusted position | The position drifts, more the further it goes |
+| Swarm shares position | GPS jamming, caught spoofing | A drone with GPS tells the others where they are | Needs the radio; a fooled drone fools the rest |
+
+Once a spoofer is caught, that drone ignores GPS for the rest of the flight.
 
 ## Controls
 
@@ -178,10 +204,12 @@ support has been tested with simulated input only, so reports from real hardware
 7. **Let the gyro drift.** Set drift to 4°/s and accelerometer trust to 0. The controller
    believes it is level while the drone tips over.
 8. **Spoof a mission.** Load the example route, tick **Spoof it** and simulate. It reports
-   "Route flown" and ends 20 m from home.
+   "Route flown" and ends 20 m from home. Now press **Protect the mission** and simulate again.
 9. **See tip vortices.** In the wind tunnel, choose spinning blades, the swirl view and the
    front slice.
 10. **Find ground effect.** Lower the drone in the wind tunnel towards the floor.
+11. **Jam half a swarm.** Fly a wide line, put a GPS jamming circle over one side, and compare
+    with **Swarm shares position** on and off.
 
 ## How it works
 
@@ -231,7 +259,9 @@ filter).
 A simple GPS receiver gives a slightly noisy position and velocity ten times a second. The
 autopilot turns "go there" into stick movements, so the same flight controller does the flying.
 Jamming removes the signal. Spoofing adds a false offset that grows at a chosen speed. The
-simulate button runs the same code as live flight, just without drawing it.
+camera countermeasure is modelled as the true ground speed with a small steady error, not as
+image processing. A single drone is a swarm of one, and the simulate button runs the same code
+as live flight, just without drawing it.
 
 ### Air
 
@@ -253,7 +283,7 @@ src/
   fly.rs             Fly screen: input, physics loop, scene
   tune.rs            Instruments window: tuning, faults, sensors
   energy.rs          battery and efficiency tabs
-  mission.rs         mission map and signals tabs
+  mission.rs         mission map, swarm and signals tabs
   chart.rs           small line charts drawn with egui
   tunnel.rs          Wind tunnel screen
   tunnel/solver.rs   GPU fluid solver
@@ -265,7 +295,8 @@ src/
     flight.rs        rigid body, ground, wind
     pid.rs           flight controller and step test
     faults.rs        damage, noisy sensors, tilt estimate
-    nav.rs           GPS, jamming, spoofing, autopilot, route simulation
+    nav.rs           GPS, jamming, spoofing, countermeasures, autopilot
+    swarm.rs         formations, collisions, route simulation
     tunnel.rs        what goes into the fluid grid
 assets/shaders/      lbm.wgsl (solver), views.wgsl (slice and smoke movement),
                      smoke.wgsl (drawing), params.wgsl (shared)
@@ -304,8 +335,9 @@ compared with measurements from a real drone.**
 - No ESC low-voltage cutoff, battery heating or ageing.
 - The compass and height sensor are always perfect.
 - Sensor noise is simple random noise.
-- Jammers have a sharp edge instead of fading with distance, and the GPS defence is far simpler
-  than real ones.
+- Jammers have a sharp edge instead of fading with distance, and the countermeasures are far
+  simpler than real ones. The camera works at any height and over any ground.
+- A swarm does not steer around its own drones; it only keeps in step.
 - The autopilot does not avoid obstacles.
 
 ## How it was built
@@ -322,6 +354,7 @@ The project grew in stages, each one runnable before the next began:
 8. Mission planner with GPS and an autopilot.
 9. Radio jamming, GPS jamming and GPS spoofing.
 10. Spinning blades in the wind tunnel.
+11. Swarm missions, and countermeasures against jamming and spoofing.
 
 Some things learned on the way:
 

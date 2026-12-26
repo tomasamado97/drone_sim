@@ -53,7 +53,7 @@ pub struct Airframe {
     /// Points that can touch the ground, relative to the centre of mass.
     contacts: Vec<Vec3>,
     /// Distance from the centre to the outer edge of the props.
-    reach: f32,
+    pub(super) reach: f32,
 }
 
 impl Airframe {
