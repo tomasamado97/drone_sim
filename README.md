@@ -16,6 +16,7 @@ how each thing works.
 
 ## Contents
 
+- [Built with AI](#built-with-ai)
 - [Getting started](#getting-started)
 - [What you can do](#what-you-can-do)
 - [Controls](#controls)
@@ -27,6 +28,16 @@ how each thing works.
 - [How it was built](#how-it-was-built)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Built with AI
+
+This project was built with AI: [Claude](https://claude.com), by Anthropic, working through
+[Claude Code](https://claude.com/claude-code). Claude wrote the code, the tests and this
+documentation. A person chose what to build and directed the work stage by stage.
+
+Keep that in mind when reading the results. The tests check the program against theory and
+against itself, and were written by the same AI as the code. Bug reports and independent review
+are very welcome.
 
 ## Getting started
 
